@@ -66,6 +66,15 @@ function MoonIcon() {
   );
 }
 
+function LogoutIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+      <path d="M16 17l5-5-5-5M21 12H9" />
+    </svg>
+  );
+}
+
 function MicIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -206,6 +215,19 @@ export default function Home() {
     }
   }
 
+  function handleLogout() {
+    try {
+      window.localStorage.removeItem(LS_SESSION);
+    } catch {
+      // ignore
+    }
+    setRecording(false);
+    setSeconds(0);
+    setSetupOpen(false);
+    setTab("recorder");
+    setAuthed(false);
+  }
+
   const selected: Session | null =
     SESSIONS.find((s) => s.id === selectedId) ?? null;
 
@@ -281,23 +303,36 @@ export default function Home() {
           <span className="font-display text-[22px] font-bold tracking-tight">
             SessionVault
           </span>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            aria-label={
-              theme === "paper" ? "Switch to Night mode" : "Switch to Paper mode"
-            }
-            aria-pressed={theme === "night"}
-            className="flex min-h-[28px] items-center gap-[5px] rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[var(--text)]"
-          >
-            <span className={theme === "paper" ? "" : "opacity-40"}>
-              <SunIcon />
-            </span>
-            <span className="h-3 w-px bg-[var(--border)]" aria-hidden="true" />
-            <span className={theme === "night" ? "" : "opacity-40"}>
-              <MoonIcon />
-            </span>
-          </button>
+          <div className="flex items-center gap-2">
+            {authed ? (
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Log out"
+                title="Log out"
+                className="flex min-h-[28px] items-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[var(--text)]"
+              >
+                <LogoutIcon />
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={
+                theme === "paper" ? "Switch to Night mode" : "Switch to Paper mode"
+              }
+              aria-pressed={theme === "night"}
+              className="flex min-h-[28px] items-center gap-[5px] rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[var(--text)]"
+            >
+              <span className={theme === "paper" ? "" : "opacity-40"}>
+                <SunIcon />
+              </span>
+              <span className="h-3 w-px bg-[var(--border)]" aria-hidden="true" />
+              <span className={theme === "night" ? "" : "opacity-40"}>
+                <MoonIcon />
+              </span>
+            </button>
+          </div>
         </header>
 
         {!authed ? (
