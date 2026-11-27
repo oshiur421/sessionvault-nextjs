@@ -106,6 +106,11 @@ export default function Home() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  // Password reset: true while the user arrived via a Supabase recovery
+  // link and must choose a new password before signing in.
+  const [resetMode, setResetMode] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
 
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
@@ -139,6 +144,7 @@ export default function Home() {
   // (no Supabase env vars): the session comes from localStorage.
   useEffect(() => {
     let cancelled = false;
+    let authSubscription: { unsubscribe: () => void } | null = null;
     try {
       const savedTheme = window.localStorage.getItem(LS_THEME);
       if (savedTheme === "night" || savedTheme === "paper") setTheme(savedTheme);
@@ -160,6 +166,23 @@ export default function Home() {
           setHydrated(true);
           return;
         }
+        // A Supabase recovery link landed here (#access_token=...&type=recovery).
+        // Show the set-new-password screen instead of signing straight in —
+        // otherwise the link is spent without the password ever changing.
+        if (window.location.hash.includes("type=recovery")) {
+          setResetMode(true);
+          setHydrated(true);
+          return;
+        }
+        const {
+          data: { subscription },
+        } = supabase.auth.onAuthStateChange((event) => {
+          if (event === "PASSWORD_RECOVERY") {
+            setResetMode(true);
+            setAuthed(false);
+          }
+        });
+        authSubscription = subscription;
         const { data } = await supabase.auth.getSession();
         if (cancelled) return;
         if (data.session) {
@@ -188,6 +211,7 @@ export default function Home() {
     void restore();
     return () => {
       cancelled = true;
+      authSubscription?.unsubscribe();
     };
   }, []);
 
@@ -285,6 +309,92 @@ export default function Home() {
         }
         finishAuth();
       }
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleForgotPassword() {
+    setAuthError(null);
+    setAuthNotice(null);
+    if (!isSupabaseConfigured()) {
+      setAuthNotice("Password reset needs real auth — connect Supabase first.");
+      return;
+    }
+    if (!email.trim()) {
+      setAuthError("Enter your email above first, then tap Forgot password?");
+      return;
+    }
+    const supabase = getSupabaseBrowser();
+    if (!supabase) {
+      setAuthError("Auth is not connected. Check your Supabase settings.");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      // No old password needed: Supabase emails a secure link, and the
+      // link opens this app's set-new-password screen. redirectTo must be
+      // allowlisted under Supabase Auth > URL Configuration > Redirect URLs.
+      const { error } = await supabase.auth.resetPasswordForEmail(
+        email.trim(),
+        { redirectTo: `${window.location.origin}/` },
+      );
+      if (error) {
+        setAuthError(error.message);
+        return;
+      }
+      setAuthNotice(
+        "Reset link sent. Check your inbox and tap the link to choose a new password.",
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleResetPassword(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+    if (newPassword.length < 6) {
+      setAuthError("Choose a password of at least 6 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setAuthError("The two passwords do not match.");
+      return;
+    }
+    const supabase = getSupabaseBrowser();
+    if (!supabase) {
+      setAuthError("Auth is not connected. Check your Supabase settings.");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const { error } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+      if (error) {
+        setAuthError(error.message);
+        return;
+      }
+      // Password changed. Drop the recovery session and its token from the
+      // URL, then ask for a normal sign-in with the new password.
+      try {
+        await supabase.auth.signOut();
+      } catch {
+        // ignore — the local cleanup below still runs.
+      }
+      try {
+        window.history.replaceState(null, "", window.location.pathname);
+      } catch {
+        // ignore
+      }
+      setResetMode(false);
+      setNewPassword("");
+      setConfirmPassword("");
+      setPassword("");
+      setAuthMode("signin");
+      setAuthNotice("Password updated. Sign in with your new password.");
     } finally {
       setAuthBusy(false);
     }
@@ -450,41 +560,85 @@ export default function Home() {
           /* ---------- Login (first screen only) ---------- */
           <main className="flex flex-1 flex-col justify-center px-5 py-10">
             <h1 className="font-display text-[30px] font-bold leading-tight">
-              {authMode === "signup" ? "Create your account" : "Welcome back"}
+              {resetMode
+                ? "Set a new password"
+                : authMode === "signup"
+                  ? "Create your account"
+                  : "Welcome back"}
             </h1>
             <p className="mt-2 text-[14px] leading-6 text-[var(--muted)]">
-              {authMode === "signup"
-                ? "Create a SessionVault account to record your classes and meetings."
-                : "Sign in to SessionVault to record your classes and meetings."}
+              {resetMode
+                ? "Choose a new password for your SessionVault account."
+                : authMode === "signup"
+                  ? "Create a SessionVault account to record your classes and meetings."
+                  : "Sign in to SessionVault to record your classes and meetings."}
             </p>
-            <form onSubmit={handleAuth} className="mt-8 flex flex-col gap-4">
-              <label className="flex flex-col gap-1.5 text-[13px] font-medium">
-                Email
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
-                  autoComplete="email"
-                  className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
-                />
-              </label>
-              <label className="flex flex-col gap-1.5 text-[13px] font-medium">
-                Password
-                <input
-                  type="password"
-                  required
-                  minLength={6}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Your password"
-                  autoComplete={
-                    authMode === "signup" ? "new-password" : "current-password"
-                  }
-                  className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
-                />
-              </label>
+            <form
+              onSubmit={resetMode ? handleResetPassword : handleAuth}
+              className="mt-8 flex flex-col gap-4"
+            >
+              {resetMode ? (
+                <>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-medium">
+                    New password
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Your new password"
+                      autoComplete="new-password"
+                      className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-medium">
+                    Confirm new password
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Repeat your new password"
+                      autoComplete="new-password"
+                      className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
+                    />
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-medium">
+                    Email
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      autoComplete="email"
+                      className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1.5 text-[13px] font-medium">
+                    Password
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Your password"
+                      autoComplete={
+                        authMode === "signup"
+                          ? "new-password"
+                          : "current-password"
+                      }
+                      className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
+                    />
+                  </label>
+                </>
+              )}
               {authError ? (
                 <p
                   role="alert"
@@ -504,26 +658,67 @@ export default function Home() {
                 className="mt-1 rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-semibold text-white disabled:opacity-60"
               >
                 {authBusy
-                  ? authMode === "signup"
-                    ? "Creating account…"
-                    : "Signing in…"
-                  : authMode === "signup"
-                    ? "Create account"
-                    : "Sign in"}
+                  ? resetMode
+                    ? "Saving…"
+                    : authMode === "signup"
+                      ? "Creating account…"
+                      : "Signing in…"
+                  : resetMode
+                    ? "Save new password"
+                    : authMode === "signup"
+                      ? "Create account"
+                      : "Sign in"}
               </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthMode(authMode === "signin" ? "signup" : "signin");
-                  setAuthError(null);
-                  setAuthNotice(null);
-                }}
-                className="text-[13px] font-semibold text-[var(--accent)]"
-              >
-                {authMode === "signin"
-                  ? "Need an account? Create one"
-                  : "Already have an account? Sign in"}
-              </button>
+              {resetMode ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetMode(false);
+                    setAuthError(null);
+                    setAuthNotice(null);
+                    try {
+                      window.history.replaceState(
+                        null,
+                        "",
+                        window.location.pathname,
+                      );
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="text-[13px] font-semibold text-[var(--accent)]"
+                >
+                  Back to sign in
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode(
+                        authMode === "signin" ? "signup" : "signin",
+                      );
+                      setAuthError(null);
+                      setAuthNotice(null);
+                    }}
+                    className="text-[13px] font-semibold text-[var(--accent)]"
+                  >
+                    {authMode === "signin"
+                      ? "Need an account? Create one"
+                      : "Already have an account? Sign in"}
+                  </button>
+                  {authMode === "signin" && isSupabaseConfigured() ? (
+                    <button
+                      type="button"
+                      onClick={handleForgotPassword}
+                      disabled={authBusy}
+                      className="text-[13px] font-medium text-[var(--muted)] disabled:opacity-60"
+                    >
+                      Forgot password?
+                    </button>
+                  ) : null}
+                </>
+              )}
             </form>
             <p className="mt-4 text-center text-[12px] leading-5 text-[var(--muted)]">
               {isSupabaseConfigured()

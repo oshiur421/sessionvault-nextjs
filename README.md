@@ -110,7 +110,18 @@ once after login and never again, and there is no Admin anywhere.
 | Logout | Clears the local session flag | Signs out of Supabase AND clears the local flag |
 | Login tracking | None | One `login_logs` row per successful sign-in |
 
-### Supervising users (no in-app Admin)
+### Password reset (Forgot password?)
+
+The login screen has a **Forgot password?** link (sign-in mode, real auth
+only). It needs no old password: Supabase emails the user a secure link, the
+link opens this app, and the app shows a **Set a new password** screen that
+saves the new password with `supabase.auth.updateUser()`. Two Supabase
+settings matter:
+
+- **Authentication → URL Configuration → Redirect URLs** must allowlist the
+  app's URL (e.g. `https://sessionvault-nextjs.vercel.app/**`), otherwise the
+  reset link falls back to the Site URL instead of the live site.
+- **Site URL** should be the live site URL too, for the same reason.
 
 There is no Admin screen in the app on purpose — an in-app admin login
 invites repeated wrong-password attempts. Supervise from the Supabase
