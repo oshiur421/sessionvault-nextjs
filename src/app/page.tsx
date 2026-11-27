@@ -3,6 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { SESSIONS, buildRaw } from "./data";
 import type { Session } from "./data";
+import {
+  getSupabaseBrowser,
+  isSupabaseConfigured,
+} from "@/lib/supabase/client";
+import { logSignIn } from "@/lib/supabase/login-log";
 
 type Theme = "paper" | "night";
 type Tab = "recorder" | "sessions" | "merge";
@@ -97,6 +102,10 @@ export default function Home() {
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
 
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
@@ -125,22 +134,61 @@ export default function Home() {
 
   const dlTimer = useRef<number | null>(null);
 
-  // Restore saved session, models state and theme (demo persistence).
+  // Restore saved session, models state and theme.
+  // Real mode: the session comes from Supabase (cookies). Demo mode
+  // (no Supabase env vars): the session comes from localStorage.
   useEffect(() => {
+    let cancelled = false;
     try {
       const savedTheme = window.localStorage.getItem(LS_THEME);
       if (savedTheme === "night" || savedTheme === "paper") setTheme(savedTheme);
-      const savedSession = window.localStorage.getItem(LS_SESSION) === "1";
-      const savedModels = window.localStorage.getItem(LS_MODELS) === "1";
-      setModelsReady(savedModels);
-      if (savedSession) {
-        setAuthed(true);
-        if (!savedModels) setSetupOpen(true);
-      }
     } catch {
-      // localStorage unavailable — stay on the login screen.
+      // localStorage unavailable — keep the default theme.
     }
-    setHydrated(true);
+    let savedModels = false;
+    try {
+      savedModels = window.localStorage.getItem(LS_MODELS) === "1";
+    } catch {
+      // ignore
+    }
+    setModelsReady(savedModels);
+
+    async function restore() {
+      if (isSupabaseConfigured()) {
+        const supabase = getSupabaseBrowser();
+        if (!supabase) {
+          setHydrated(true);
+          return;
+        }
+        const { data } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (data.session) {
+          try {
+            window.localStorage.setItem(LS_SESSION, "1");
+          } catch {
+            // ignore
+          }
+          setAuthed(true);
+          if (!savedModels) setSetupOpen(true);
+        }
+      } else {
+        let savedSession = false;
+        try {
+          savedSession = window.localStorage.getItem(LS_SESSION) === "1";
+        } catch {
+          // ignore
+        }
+        if (savedSession) {
+          setAuthed(true);
+          if (!savedModels) setSetupOpen(true);
+        }
+      }
+      setHydrated(true);
+    }
+    void restore();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Recording timer.
@@ -176,8 +224,7 @@ export default function Home() {
     window.setTimeout(() => setCopied((c) => (c === key ? null : c)), 1800);
   }
 
-  function handleLogin(e: React.FormEvent) {
-    e.preventDefault();
+  function finishAuth() {
     try {
       window.localStorage.setItem(LS_SESSION, "1");
     } catch {
@@ -186,6 +233,61 @@ export default function Home() {
     setAuthed(true);
     setTab("recorder");
     if (!modelsReady) setSetupOpen(true);
+  }
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthNotice(null);
+
+    // Demo mode — no Supabase configured, any email and password works.
+    if (!isSupabaseConfigured()) {
+      finishAuth();
+      return;
+    }
+    const supabase = getSupabaseBrowser();
+    if (!supabase) {
+      setAuthError("Auth is not connected. Check your Supabase settings.");
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      if (authMode === "signup") {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password,
+        });
+        if (error) {
+          setAuthError(error.message);
+          return;
+        }
+        if (data.session && data.user) {
+          // Email confirmation is off — signed in straight away.
+          await logSignIn(supabase, data.user.id, data.user.email ?? email);
+          finishAuth();
+        } else {
+          // Email confirmation is on — the user must confirm first.
+          setAuthNotice(
+            "Account created. Check your inbox to confirm your email, then sign in.",
+          );
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email,
+          password,
+        });
+        if (error) {
+          setAuthError(error.message);
+          return;
+        }
+        if (data.user) {
+          await logSignIn(supabase, data.user.id, data.user.email ?? email);
+        }
+        finishAuth();
+      }
+    } finally {
+      setAuthBusy(false);
+    }
   }
 
   function startDownload() {
@@ -215,7 +317,16 @@ export default function Home() {
     }
   }
 
-  function handleLogout() {
+  async function handleLogout() {
+    // Real mode: sign out of Supabase too, not just the local flag.
+    if (isSupabaseConfigured()) {
+      const supabase = getSupabaseBrowser();
+      try {
+        await supabase?.auth.signOut();
+      } catch {
+        // ignore — still clear the local session below.
+      }
+    }
     try {
       window.localStorage.removeItem(LS_SESSION);
     } catch {
@@ -339,12 +450,14 @@ export default function Home() {
           /* ---------- Login (first screen only) ---------- */
           <main className="flex flex-1 flex-col justify-center px-5 py-10">
             <h1 className="font-display text-[30px] font-bold leading-tight">
-              Welcome back
+              {authMode === "signup" ? "Create your account" : "Welcome back"}
             </h1>
             <p className="mt-2 text-[14px] leading-6 text-[var(--muted)]">
-              Sign in to SessionVault to record your classes and meetings.
+              {authMode === "signup"
+                ? "Create a SessionVault account to record your classes and meetings."
+                : "Sign in to SessionVault to record your classes and meetings."}
             </p>
-            <form onSubmit={handleLogin} className="mt-8 flex flex-col gap-4">
+            <form onSubmit={handleAuth} className="mt-8 flex flex-col gap-4">
               <label className="flex flex-col gap-1.5 text-[13px] font-medium">
                 Email
                 <input
@@ -362,23 +475,60 @@ export default function Home() {
                 <input
                   type="password"
                   required
+                  minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Your password"
-                  autoComplete="current-password"
+                  autoComplete={
+                    authMode === "signup" ? "new-password" : "current-password"
+                  }
                   className="rounded-xl border border-[var(--border)] bg-[var(--input-bg)] px-3.5 py-3 text-[15px] font-normal outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]"
                 />
               </label>
+              {authError ? (
+                <p
+                  role="alert"
+                  className="rounded-xl border border-[#d93f28]/40 bg-[#d93f28]/10 px-3.5 py-2.5 text-[13px] leading-5 text-[#b3261e]"
+                >
+                  {authError}
+                </p>
+              ) : null}
+              {authNotice ? (
+                <p className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-[13px] leading-5 text-[var(--muted)]">
+                  {authNotice}
+                </p>
+              ) : null}
               <button
                 type="submit"
-                className="mt-1 rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-semibold text-white"
+                disabled={authBusy}
+                className="mt-1 rounded-full bg-[var(--accent)] py-3.5 text-[15px] font-semibold text-white disabled:opacity-60"
               >
-                Sign in
+                {authBusy
+                  ? authMode === "signup"
+                    ? "Creating account…"
+                    : "Signing in…"
+                  : authMode === "signup"
+                    ? "Create account"
+                    : "Sign in"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode(authMode === "signin" ? "signup" : "signin");
+                  setAuthError(null);
+                  setAuthNotice(null);
+                }}
+                className="text-[13px] font-semibold text-[var(--accent)]"
+              >
+                {authMode === "signin"
+                  ? "Need an account? Create one"
+                  : "Already have an account? Sign in"}
               </button>
             </form>
             <p className="mt-4 text-center text-[12px] leading-5 text-[var(--muted)]">
-              Demo only — any email and password works. In the real app,
-              accounts are created with Supabase Auth.
+              {isSupabaseConfigured()
+                ? "Real auth is connected — accounts are stored in Supabase."
+                : "Demo mode — any email and password works. Real auth is not connected yet."}
             </p>
             <p className="mt-8 text-center text-[12px] text-[var(--muted)]">
               On device · Nothing leaves your browser
