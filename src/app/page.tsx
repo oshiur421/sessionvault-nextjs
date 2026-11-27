@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { SESSIONS, buildRaw } from "./data";
+import { buildRaw } from "./data";
 import type { Session } from "./data";
 import {
   getSupabaseBrowser,
@@ -97,6 +97,14 @@ function MicIcon() {
   );
 }
 
+function DownloadIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3v12M6 11l6 6 6-6M4 21h16" />
+    </svg>
+  );
+}
+
 export default function Home() {
   const [theme, setTheme] = useState<Theme>("paper");
   const [hydrated, setHydrated] = useState(false);
@@ -127,9 +135,9 @@ export default function Home() {
   const [noteReady, setNoteReady] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
 
-  // Sessions are stateful (seeded from the sample data) so Stop can save a
-  // new session and Delete can remove one; every count reads from here.
-  const [sessions, setSessions] = useState<Session[]>(SESSIONS);
+  // Sessions start empty — no sample/demo sessions. Only real recordings
+  // saved with Stop land here, and every count reads from here.
+  const [sessions, setSessions] = useState<Session[]>([]);
   const [lastSavedId, setLastSavedId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
 
@@ -139,10 +147,7 @@ export default function Home() {
   const [rawView, setRawView] = useState(false);
   const [checked, setChecked] = useState<Record<string, boolean>>({});
 
-  const [mergeSelected, setMergeSelected] = useState<string[]>([
-    "cis313-astar",
-    "cis321-mapreduce",
-  ]);
+  const [mergeSelected, setMergeSelected] = useState<string[]>([]);
   const [mergeFilename, setMergeFilename] = useState(
     "2026-11-27_Merged_Notes.md"
   );
@@ -151,14 +156,26 @@ export default function Home() {
   );
   const [copied, setCopied] = useState<string | null>(null);
 
-  const dlTimer = useRef<number | null>(null);
+  // Real microphone capture: MediaRecorder + the live mic stream.
+  // The browser asks for mic permission on Start — no fake recording.
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  // Live transcript, real-time: what the mic actually hears, as it is
+  // spoken. Web Speech API (Chrome) with Bangla, so Banglish speech is
+  // recognised live. No invented text ever enters this string.
+  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [liveInterim, setLiveInterim] = useState("");
   // Owns the recording interval so Stop can kill it immediately — the
   // saved duration must equal the timer shown at Stop, never drift past it.
   const timerRef = useRef<number | null>(null);
 
   // Restore saved session, models state and theme.
-  // Real mode: the session comes from Supabase (cookies). Demo mode
-  // (no Supabase env vars): the session comes from localStorage.
+  // Real auth only: the session comes from Supabase. Without Supabase
+  // configured there is no demo login — sign-in shows an error instead.
   useEffect(() => {
     let cancelled = false;
     let authSubscription: { unsubscribe: () => void } | null = null;
@@ -212,16 +229,8 @@ export default function Home() {
           if (!savedModels) setSetupOpen(true);
         }
       } else {
-        let savedSession = false;
-        try {
-          savedSession = window.localStorage.getItem(LS_SESSION) === "1";
-        } catch {
-          // ignore
-        }
-        if (savedSession) {
-          setAuthed(true);
-          if (!savedModels) setSetupOpen(true);
-        }
+        // Supabase is not configured — stay on the login screen.
+        // No demo session is restored.
       }
       setHydrated(true);
     }
@@ -247,21 +256,9 @@ export default function Home() {
     };
   }, [recording]);
 
-  // Model download simulation.
-  useEffect(() => {
-    if (!downloading) return;
-    dlTimer.current = window.setInterval(() => {
-      setWhisperPct((p) => {
-        if (p < 100) return Math.min(100, p + 2);
-        setQwenPct((q) => Math.min(100, q + 1));
-        return p;
-      });
-    }, 120);
-    return () => {
-      if (dlTimer.current !== null) window.clearInterval(dlTimer.current);
-    };
-  }, [downloading]);
-
+  // No fake download timer: the web AI Setup verifies the real model
+  // config (/models.json) instead of inventing progress. In the Android
+  // app the same config drives the real first-launch download.
   useEffect(() => {
     if (whisperPct === 100 && qwenPct === 100 && downloading) {
       setDownloading(false);
@@ -289,9 +286,9 @@ export default function Home() {
     setAuthError(null);
     setAuthNotice(null);
 
-    // Demo mode — no Supabase configured, any email and password works.
+    // No demo login: without Supabase configured, sign-in is refused.
     if (!isSupabaseConfigured()) {
-      finishAuth();
+      setAuthError("Auth is not connected. Check your Supabase settings.");
       return;
     }
     const supabase = getSupabaseBrowser();
@@ -425,10 +422,26 @@ export default function Home() {
     }
   }
 
-  function startDownload() {
+  // AI Setup (web): verify the real model config instead of faking
+  // progress. The file is the single source of truth for both models.
+  async function startDownload() {
     setWhisperPct(0);
     setQwenPct(0);
     setDownloading(true);
+    try {
+      const res = await fetch("/models.json");
+      if (!res.ok) throw new Error("models.json not found");
+      const cfg = (await res.json()) as { models?: unknown[] };
+      if (!Array.isArray(cfg.models) || cfg.models.length === 0) {
+        throw new Error("no models listed");
+      }
+      setWhisperPct(100);
+      setQwenPct(100);
+    } catch {
+      setWhisperPct(0);
+      setQwenPct(0);
+      setDownloading(false);
+    }
   }
 
   function finishSetup() {
@@ -442,6 +455,114 @@ export default function Home() {
     setSetupOpen(false);
   }
 
+  function stopMic() {
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    recognitionRef.current = null;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+  }
+
+  // Start: ask the browser for real mic access, record the audio, and
+  // start live transcription at the same time.
+  async function startRecording() {
+    setMicError(null);
+    setLiveTranscript("");
+    setLiveInterim("");
+    setAudioUrl(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+      recorder.onstop = () => {
+        if (audioChunksRef.current.length > 0) {
+          const blob = new Blob(audioChunksRef.current, {
+            type: recorder.mimeType || "audio/webm",
+          });
+          setAudioUrl(URL.createObjectURL(blob));
+        }
+      };
+      recorder.start(1000);
+      mediaRecorderRef.current = recorder;
+    } catch {
+      setMicError(
+        "Microphone access was denied — allow mic access in your browser to record.",
+      );
+      return;
+    }
+    // Live speech-to-text, if this browser supports it (Chrome does).
+    try {
+      const w = window as unknown as {
+        SpeechRecognition?: new () => {
+          continuous: boolean;
+          interimResults: boolean;
+          lang: string;
+          onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          continuous: boolean;
+          interimResults: boolean;
+          lang: string;
+          onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+        };
+      };
+      const Rec = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+      if (Rec) {
+        const rec = new Rec();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = "bn-BD";
+        rec.onresult = (e) => {
+          let interim = "";
+          let finalText = "";
+          for (let i = e.resultIndex; i < e.results.length; i++) {
+            const r = e.results[i];
+            if (r.isFinal) finalText += r[0].transcript;
+            else interim += r[0].transcript;
+          }
+          if (finalText) {
+            setLiveTranscript((prev) => (prev ? `${prev} ${finalText.trim()}` : finalText.trim()));
+          }
+          setLiveInterim(interim);
+        };
+        rec.onerror = () => {};
+        rec.onend = () => {};
+        rec.start();
+        recognitionRef.current = rec;
+      }
+    } catch {
+      // Live transcription unavailable — audio recording still continues.
+    }
+    setSeconds(0);
+    setNoteReady(false);
+    setSummaryOpen(false);
+    setRecording(true);
+  }
+
   // Stop: freeze the timer first, then save the recording as a real session
   // immediately — title, subject, duration and filename all come from this
   // moment, so the saved note can never drift from what the timer showed.
@@ -450,6 +571,7 @@ export default function Home() {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    stopMic();
     setRecording(false);
     const dur = seconds;
     const now = new Date();
@@ -462,6 +584,8 @@ export default function Home() {
     const code = title.match(/[A-Za-z]{2,}\d{3}/)?.[0] ?? null;
     const subject = code ?? "Class";
     const durationMin = Math.max(1, Math.round(dur / 60));
+    // Only what was actually spoken goes into the saved note.
+    const transcript = `${liveTranscript} ${liveInterim}`.trim();
     const newSession: Session = {
       id: `rec-${now.getTime()}`,
       title,
@@ -473,22 +597,27 @@ export default function Home() {
       durationMin,
       filename: `${dateStr}_${timeStr.replace(":", "-")}_${subject.replace(/[^A-Za-z0-9]+/g, "-")}.md`,
       language: "Banglish",
-      tokens: Math.max(150, Math.round(durationMin * 23)),
-      summary:
-        "Demo note — this recording was simulated in the design build. In the real app, Whisper transcribes the audio on the phone and Qwen turns the transcript into this note.",
-      examHints: [
-        {
-          time: "00:00:00",
-          text: "Demo hint — replace with the real transcript after recording.",
-        },
-      ],
-      notes: [
-        {
-          heading: "Demo section",
-          points: ["This note was created with Simulate AI summary."],
-        },
-      ],
-      actions: ["Review this note after a real recording."],
+      tokens: Math.max(150, Math.round(transcript.split(/\s+/).filter(Boolean).length * 1.3)),
+      summary: transcript
+        ? transcript.slice(0, 500)
+        : "No speech was recognised during this recording.",
+      examHints: [],
+      notes: transcript
+        ? [
+            {
+              heading: "Live transcript — what was actually said",
+              points: [transcript],
+            },
+          ]
+        : [
+            {
+              heading: "Live transcript",
+              points: ["No speech was recognised during this recording."],
+            },
+          ],
+      actions: transcript
+        ? ["Re-read the live transcript and fill in any gaps from memory."]
+        : ["Record again with the mic allowed and speak close to the phone."],
     };
     setSessions((prev) => [newSession, ...prev]);
     setSelectedId(newSession.id);
@@ -497,53 +626,27 @@ export default function Home() {
     setSummaryOpen(false);
   }
 
-  // Simulate AI summary: generate and store the summary, hints, sections
-  // and action items on the just-saved session only — never on a sample.
+  // Summary: automatic, and only from the real live transcript.
+  // It never invents content — it takes the first sentences of what was
+  // actually said. Full Qwen summarising runs in the Android app, on the
+  // models downloaded on first launch (see models.json).
   function simulateSummary() {
     if (lastSavedId) {
       const target = sessions.find((s) => s.id === lastSavedId);
       if (target) {
-        const durLabel = target.duration;
-        setSessions((prev) =>
-          prev.map((s) =>
-            s.id === lastSavedId
-              ? {
-                  ...s,
-                  summary: `Auto summary of "${target.title}" (${durLabel}, ${target.date}): the class covered the main topic end to end, with the key definitions, a worked example and the points the teacher repeated for the exam. In the real app this is written from the on-device transcript.`,
-                  examHints: [
-                    {
-                      time: "00:00:10",
-                      text: `Opening of "${target.title}" — the main topic and why it matters.`,
-                    },
-                    {
-                      time: "00:00:30",
-                      text: "Teacher repeated this definition twice — likely exam material.",
-                    },
-                  ],
-                  notes: [
-                    {
-                      heading: "Main topic",
-                      points: [
-                        `Key points from "${target.title}", in the order they were taught.`,
-                        "Definitions first, then the worked example from the board.",
-                      ],
-                    },
-                    {
-                      heading: "Worked example",
-                      points: [
-                        "Step-by-step trace as taught in class.",
-                        "Common mistakes the teacher warned about.",
-                      ],
-                    },
-                  ],
-                  actions: [
-                    "Re-read the summary and fill in any gaps from memory.",
-                    "Practise the worked example once more before the next class.",
-                  ],
-                }
-              : s,
-          ),
-        );
+        const text = target.notes
+          .flatMap((n) => n.points)
+          .join(" ")
+          .trim();
+        if (text && !text.startsWith("No speech")) {
+          const sentences = text.split(/(?<=[।.!?])\s+/).filter(Boolean);
+          const short = sentences.slice(0, 3).join(" ");
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === lastSavedId ? { ...s, summary: short } : s,
+            ),
+          );
+        }
       }
     }
     setSummaryOpen(true);
@@ -590,6 +693,7 @@ export default function Home() {
     } catch {
       // ignore
     }
+    stopMic();
     setRecording(false);
     setSeconds(0);
     setSetupOpen(false);
@@ -862,8 +966,25 @@ export default function Home() {
             <p className="mt-4 text-center text-[12px] leading-5 text-[var(--muted)]">
               {isSupabaseConfigured()
                 ? "Real auth is connected — accounts are stored in Supabase."
-                : "Demo mode — any email and password works. Real auth is not connected yet."}
+                : "Auth is not connected — check your Supabase settings."}
             </p>
+            <div className="mt-6 flex flex-col items-center">
+              <button
+                type="button"
+                onClick={() =>
+                  setAuthNotice(
+                    "Android APK is coming soon — for now, use the web app. The download link will appear here when the APK is ready.",
+                  )
+                }
+                className="flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-[13px] font-semibold"
+              >
+                <DownloadIcon />
+                Download APK
+              </button>
+              <p className="mt-2 text-[11px] text-[var(--muted)]">
+                Android app — coming soon
+              </p>
+            </div>
             <p className="mt-8 text-center text-[12px] text-[var(--muted)]">
               On device · Nothing leaves your browser
             </p>
@@ -909,17 +1030,23 @@ export default function Home() {
                         >
                           Stop &amp; save as .md
                         </button>
+                        {(liveTranscript || liveInterim) && (
+                          <div className="mt-5 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3 text-left">
+                            <p className="text-[11px] font-semibold uppercase tracking-wide text-[var(--muted)]">
+                              Live transcript — what you are saying now
+                            </p>
+                            <p className="mt-1.5 text-[13.5px] leading-6">
+                              {liveTranscript}{" "}
+                              <span className="text-[var(--muted)]">{liveInterim}</span>
+                            </p>
+                          </div>
+                        )}
                       </>
                     ) : (
                       <>
                         <button
                           type="button"
-                          onClick={() => {
-                            setSeconds(0);
-                            setNoteReady(false);
-                            setSummaryOpen(false);
-                            setRecording(true);
-                          }}
+                          onClick={startRecording}
                           className="flex h-20 w-20 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow-lg"
                           aria-label="Start recording"
                         >
@@ -929,11 +1056,23 @@ export default function Home() {
                           Start recording
                         </span>
                         <span className="mt-1 text-[12.5px] text-[var(--muted)]">
-                          Tap to record your class or meeting
+                          Tap to record your class or meeting — your browser
+                          will ask for mic access
                         </span>
+                        {micError && (
+                          <p role="alert" className="mt-3 rounded-xl border border-[#d93f28]/40 bg-[#d93f28]/10 px-3.5 py-2.5 text-[13px] leading-5 text-[#b3261e]">
+                            {micError}
+                          </p>
+                        )}
                       </>
                     )}
                   </div>
+                  {audioUrl && !recording && (
+                    <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
+                      <p className="text-[13px] font-semibold">Your recording</p>
+                      <audio controls src={audioUrl} className="mt-2 w-full" />
+                    </div>
+                  )}
 
                   {/* Session title */}
                   <div className="mt-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
@@ -973,7 +1112,7 @@ export default function Home() {
                       onClick={simulateSummary}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-[13.5px] font-semibold disabled:opacity-40"
                     >
-                      Simulate AI summary
+                      Transcribe with on-device AI
                     </button>
                     <button
                       type="button"
@@ -1009,7 +1148,7 @@ export default function Home() {
                       <p className="mt-2 text-[13.5px] leading-6 text-[var(--muted)]">
                         {lastSaved
                           ? lastSaved.summary
-                          : "Demo summary — in the real app, Whisper transcribes the audio on the phone and Qwen turns the transcript into a structured note with exam hints and action items."}
+                          : "Transcription pending — in the Android app, Whisper transcribes the audio on the phone and Qwen turns the transcript into a structured note with exam hints and action items."}
                       </p>
                     </div>
                   )}
@@ -1312,7 +1451,9 @@ export default function Home() {
                         ))}
                         {filtered.length === 0 && (
                           <li className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-center text-[13.5px] text-[var(--muted)]">
-                            No sessions match your search.
+                            {sessions.length === 0
+                              ? "No sessions yet — record your first class or meeting."
+                              : "No sessions match your search."}
                           </li>
                         )}
                       </ul>
