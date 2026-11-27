@@ -80,6 +80,14 @@ function LogoutIcon() {
   );
 }
 
+function TrashIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    </svg>
+  );
+}
+
 function MicIcon() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -119,6 +127,12 @@ export default function Home() {
   const [noteReady, setNoteReady] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
 
+  // Sessions are stateful (seeded from the sample data) so Stop can save a
+  // new session and Delete can remove one; every count reads from here.
+  const [sessions, setSessions] = useState<Session[]>(SESSIONS);
+  const [lastSavedId, setLastSavedId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
+
   const [query, setQuery] = useState("");
   const [subjectFilter, setSubjectFilter] = useState("All");
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -138,6 +152,9 @@ export default function Home() {
   const [copied, setCopied] = useState<string | null>(null);
 
   const dlTimer = useRef<number | null>(null);
+  // Owns the recording interval so Stop can kill it immediately — the
+  // saved duration must equal the timer shown at Stop, never drift past it.
+  const timerRef = useRef<number | null>(null);
 
   // Restore saved session, models state and theme.
   // Real mode: the session comes from Supabase (cookies). Demo mode
@@ -215,11 +232,19 @@ export default function Home() {
     };
   }, []);
 
-  // Recording timer.
+  // Recording timer. The interval id lives in timerRef so Stop can clear
+  // it synchronously in the same tick (fixing the saved duration drifting
+  // past the timer shown at Stop).
   useEffect(() => {
     if (!recording) return;
-    const id = window.setInterval(() => setSeconds((s) => s + 1), 1000);
-    return () => window.clearInterval(id);
+    timerRef.current = window.setInterval(
+      () => setSeconds((s) => s + 1),
+      1000,
+    );
+    return () => {
+      if (timerRef.current !== null) window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    };
   }, [recording]);
 
   // Model download simulation.
@@ -417,6 +442,129 @@ export default function Home() {
     setSetupOpen(false);
   }
 
+  // Stop: freeze the timer first, then save the recording as a real session
+  // immediately — title, subject, duration and filename all come from this
+  // moment, so the saved note can never drift from what the timer showed.
+  function stopRecording() {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    setRecording(false);
+    const dur = seconds;
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    const title =
+      sessionTitle.trim() ||
+      (autoTitle ? "CIS313 — Auto-detected topic" : "New class recording");
+    const code = title.match(/[A-Za-z]{2,}\d{3}/)?.[0] ?? null;
+    const subject = code ?? "Class";
+    const durationMin = Math.max(1, Math.round(dur / 60));
+    const newSession: Session = {
+      id: `rec-${now.getTime()}`,
+      title,
+      subject,
+      category: "Class",
+      date: dateStr,
+      time: timeStr,
+      duration: fmtTimer(dur),
+      durationMin,
+      filename: `${dateStr}_${timeStr.replace(":", "-")}_${subject.replace(/[^A-Za-z0-9]+/g, "-")}.md`,
+      language: "Banglish",
+      tokens: Math.max(150, Math.round(durationMin * 23)),
+      summary:
+        "Demo note — this recording was simulated in the design build. In the real app, Whisper transcribes the audio on the phone and Qwen turns the transcript into this note.",
+      examHints: [
+        {
+          time: "00:00:00",
+          text: "Demo hint — replace with the real transcript after recording.",
+        },
+      ],
+      notes: [
+        {
+          heading: "Demo section",
+          points: ["This note was created with Simulate AI summary."],
+        },
+      ],
+      actions: ["Review this note after a real recording."],
+    };
+    setSessions((prev) => [newSession, ...prev]);
+    setSelectedId(newSession.id);
+    setLastSavedId(newSession.id);
+    setNoteReady(true);
+    setSummaryOpen(false);
+  }
+
+  // Simulate AI summary: generate and store the summary, hints, sections
+  // and action items on the just-saved session only — never on a sample.
+  function simulateSummary() {
+    if (lastSavedId) {
+      const target = sessions.find((s) => s.id === lastSavedId);
+      if (target) {
+        const durLabel = target.duration;
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === lastSavedId
+              ? {
+                  ...s,
+                  summary: `Auto summary of "${target.title}" (${durLabel}, ${target.date}): the class covered the main topic end to end, with the key definitions, a worked example and the points the teacher repeated for the exam. In the real app this is written from the on-device transcript.`,
+                  examHints: [
+                    {
+                      time: "00:00:10",
+                      text: `Opening of "${target.title}" — the main topic and why it matters.`,
+                    },
+                    {
+                      time: "00:00:30",
+                      text: "Teacher repeated this definition twice — likely exam material.",
+                    },
+                  ],
+                  notes: [
+                    {
+                      heading: "Main topic",
+                      points: [
+                        `Key points from "${target.title}", in the order they were taught.`,
+                        "Definitions first, then the worked example from the board.",
+                      ],
+                    },
+                    {
+                      heading: "Worked example",
+                      points: [
+                        "Step-by-step trace as taught in class.",
+                        "Common mistakes the teacher warned about.",
+                      ],
+                    },
+                  ],
+                  actions: [
+                    "Re-read the summary and fill in any gaps from memory.",
+                    "Practise the worked example once more before the next class.",
+                  ],
+                }
+              : s,
+          ),
+        );
+      }
+    }
+    setSummaryOpen(true);
+    setNoteReady(true);
+  }
+
+  // Delete: remove the session from state everywhere at once. Nothing is
+  // removed until this runs — the confirm sheet only sets deleteTarget.
+  function confirmDelete() {
+    if (!deleteTarget) return;
+    const id = deleteTarget.id;
+    setSessions((prev) => prev.filter((s) => s.id !== id));
+    setMergeSelected((prev) => prev.filter((mid) => mid !== id));
+    if (selectedId === id) {
+      setSelectedId(null);
+      setRawView(false);
+    }
+    if (lastSavedId === id) setLastSavedId(null);
+    setDeleteTarget(null);
+  }
+
   function toggleTheme() {
     const next: Theme = theme === "paper" ? "night" : "paper";
     setTheme(next);
@@ -450,9 +598,12 @@ export default function Home() {
   }
 
   const selected: Session | null =
-    SESSIONS.find((s) => s.id === selectedId) ?? null;
+    sessions.find((s) => s.id === selectedId) ?? null;
 
-  const filtered = SESSIONS.filter((s) => {
+  const lastSaved: Session | null =
+    sessions.find((s) => s.id === lastSavedId) ?? null;
+
+  const filtered = sessions.filter((s) => {
     const q = query.trim().toLowerCase();
     const matchesQuery =
       !q ||
@@ -464,47 +615,35 @@ export default function Home() {
     return matchesQuery && matchesSubject;
   });
 
-  const mergeTotalTokens = SESSIONS.filter((s) =>
-    mergeSelected.includes(s.id)
-  ).reduce((sum, s) => sum + s.tokens, 0);
+  const mergeTotalTokens = sessions
+    .filter((s) => mergeSelected.includes(s.id))
+    .reduce((sum, s) => sum + s.tokens, 0);
+
+  // "Saved locally" size, computed from the actual notes on disk.
+  const savedKB = Math.max(
+    1,
+    Math.round(
+      sessions.reduce((sum, s) => sum + buildRaw(s).length, 0) / 1024,
+    ),
+  );
+
+  // AI Setup progress: one overall number from the two download steps.
+  // The popup shows only this — no model names or sizes anywhere in it.
+  const overallPct = Math.round((whisperPct + qwenPct) / 2);
+  const setupStatus = downloading
+    ? overallPct === 100
+      ? "Download complete"
+      : "Downloading…"
+    : overallPct === 100
+      ? "Download complete"
+      : "Not downloaded yet";
 
   const recordedTitle =
     sessionTitle.trim() ||
     (autoTitle ? "CIS313 — Auto-detected topic" : "Untitled session");
 
-  const recordedMd = [
-    "---",
-    "date: 2026-11-27",
-    "time: 05:23",
-    "category: Class",
-    "subject: CIS313",
-    "duration: " + fmtTimer(seconds),
-    "language: Banglish",
-    "---",
-    "",
-    `# ${recordedTitle}`,
-    "",
-    "## Summary",
-    "",
-    "Demo note — this recording was simulated in the design build. In the real app, Whisper transcribes the audio on the phone and Qwen turns the transcript into this note.",
-    "",
-    "## Exam hints and key takeaways",
-    "",
-    "- [00:00:00] Demo hint — replace with the real transcript after recording.",
-    "",
-    "## Structured notes",
-    "",
-    "### Demo section",
-    "",
-    "- This note was created with Simulate AI summary.",
-    "",
-    "## Action items",
-    "",
-    "- [ ] Review this note after a real recording.",
-    "",
-  ].join("\n");
-
-  const mergedMd = SESSIONS.filter((s) => mergeSelected.includes(s.id))
+  const mergedMd = sessions
+    .filter((s) => mergeSelected.includes(s.id))
     .map((s) => buildRaw(s))
     .join("\n\n---\n\n");
 
@@ -765,10 +904,7 @@ export default function Home() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => {
-                            setRecording(false);
-                            setNoteReady(true);
-                          }}
+                          onClick={stopRecording}
                           className="mt-5 rounded-full bg-[var(--accent)] px-8 py-3 text-[15px] font-semibold text-white"
                         >
                           Stop &amp; save as .md
@@ -834,10 +970,7 @@ export default function Home() {
                     <button
                       type="button"
                       disabled={!noteReady && !summaryOpen}
-                      onClick={() => {
-                        setSummaryOpen(true);
-                        setNoteReady(true);
-                      }}
+                      onClick={simulateSummary}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-[13.5px] font-semibold disabled:opacity-40"
                     >
                       Simulate AI summary
@@ -847,7 +980,9 @@ export default function Home() {
                       disabled={!noteReady}
                       onClick={() => {
                         setTab("sessions");
-                        setSelectedId("cis313-astar");
+                        setSelectedId(
+                          lastSavedId ?? sessions[0]?.id ?? null,
+                        );
                       }}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-3 text-[13.5px] font-semibold disabled:opacity-40"
                     >
@@ -855,12 +990,10 @@ export default function Home() {
                     </button>
                     <button
                       type="button"
-                      disabled={!noteReady}
+                      disabled={!noteReady || !lastSaved}
                       onClick={() =>
-                        downloadFile(
-                          "2026-11-27_05-23_CIS313_Recorded.md",
-                          recordedMd
-                        )
+                        lastSaved &&
+                        downloadFile(lastSaved.filename, buildRaw(lastSaved))
                       }
                       className="col-span-2 rounded-xl bg-[var(--text)] px-3 py-3 text-[13.5px] font-semibold text-[var(--bg)] disabled:opacity-40"
                     >
@@ -871,13 +1004,12 @@ export default function Home() {
                   {summaryOpen && (
                     <div className="mt-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4">
                       <h2 className="font-display text-[17px] font-bold">
-                        {recordedTitle}
+                        {lastSaved ? lastSaved.title : recordedTitle}
                       </h2>
                       <p className="mt-2 text-[13.5px] leading-6 text-[var(--muted)]">
-                        Demo summary — in the real app, Whisper transcribes
-                        the audio on the phone and Qwen turns the transcript
-                        into a structured note with exam hints and action
-                        items.
+                        {lastSaved
+                          ? lastSaved.summary
+                          : "Demo summary — in the real app, Whisper transcribes the audio on the phone and Qwen turns the transcript into a structured note with exam hints and action items."}
                       </p>
                     </div>
                   )}
@@ -955,6 +1087,15 @@ export default function Home() {
                         >
                           Download .md
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(selected)}
+                          aria-label={`Delete ${selected.title}`}
+                          title="Delete this session"
+                          className="flex items-center rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[var(--muted)]"
+                        >
+                          <TrashIcon />
+                        </button>
                       </div>
 
                       {rawView ? (
@@ -1003,24 +1144,26 @@ export default function Home() {
                             {selected.summary}
                           </p>
 
-                          <div className="mt-4 rounded-2xl border-l-4 border-[var(--hint-border)] bg-[var(--hint-bg)] p-4">
-                            <h2 className="font-display text-[16px] font-bold text-[var(--accent)]">
-                              Exam hints and key takeaways
-                            </h2>
-                            <ul className="mt-2 flex flex-col gap-2.5">
-                              {selected.examHints.map((h) => (
-                                <li
-                                  key={h.time}
-                                  className="text-[13.5px] leading-5"
-                                >
-                                  <span className="font-mono text-[12px] text-[var(--accent)]">
-                                    {h.time}
-                                  </span>{" "}
-                                  — {h.text}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
+                          {selected.examHints.length > 0 && (
+                            <div className="mt-4 rounded-2xl border-l-4 border-[var(--hint-border)] bg-[var(--hint-bg)] p-4">
+                              <h2 className="font-display text-[16px] font-bold text-[var(--accent)]">
+                                Exam hints and key takeaways
+                              </h2>
+                              <ul className="mt-2 flex flex-col gap-2.5">
+                                {selected.examHints.map((h) => (
+                                  <li
+                                    key={h.time}
+                                    className="text-[13.5px] leading-5"
+                                  >
+                                    <span className="font-mono text-[12px] text-[var(--accent)]">
+                                      {h.time}
+                                    </span>{" "}
+                                    — {h.text}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
 
                           <h2 className="font-display mt-5 text-[17px] font-bold">
                             Structured notes
@@ -1097,22 +1240,22 @@ export default function Home() {
                       </div>
                       <div className="mt-3 flex flex-wrap gap-2">
                         {[
-                          { label: "All", count: SESSIONS.length },
+                          { label: "All", count: sessions.length },
                           {
                             label: "CIS313",
-                            count: SESSIONS.filter(
+                            count: sessions.filter(
                               (s) => s.subject === "CIS313"
                             ).length,
                           },
                           {
                             label: "CIS321",
-                            count: SESSIONS.filter(
+                            count: sessions.filter(
                               (s) => s.subject === "CIS321"
                             ).length,
                           },
                           {
                             label: "Meetings",
-                            count: SESSIONS.filter(
+                            count: sessions.filter(
                               (s) => s.subject === "Meetings"
                             ).length,
                           },
@@ -1133,14 +1276,17 @@ export default function Home() {
                       </div>
                       <ul className="mt-4 flex flex-col gap-2.5">
                         {filtered.map((s) => (
-                          <li key={s.id}>
+                          <li
+                            key={s.id}
+                            className="flex items-stretch gap-2 rounded-2xl border border-[var(--border)] bg-[var(--surface)]"
+                          >
                             <button
                               type="button"
                               onClick={() => {
                                 setSelectedId(s.id);
                                 setRawView(false);
                               }}
-                              className="w-full rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 text-left"
+                              className="min-w-0 flex-1 p-4 text-left"
                             >
                               <span className="font-display block text-[16px] font-bold leading-snug">
                                 {s.title}
@@ -1153,6 +1299,15 @@ export default function Home() {
                                 {s.filename}
                               </span>
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget(s)}
+                              aria-label={`Delete ${s.title}`}
+                              title="Delete this session"
+                              className="mr-2 flex w-9 shrink-0 items-center justify-center self-center text-[var(--muted)]"
+                            >
+                              <TrashIcon />
+                            </button>
                           </li>
                         ))}
                         {filtered.length === 0 && (
@@ -1162,7 +1317,8 @@ export default function Home() {
                         )}
                       </ul>
                       <p className="mt-5 text-center text-[12px] text-[var(--muted)]">
-                        Saved locally — 4 files · 64 KB
+                        Saved locally — {sessions.length} files · {savedKB}{" "}
+                        KB
                       </p>
                     </div>
                   )}
@@ -1180,7 +1336,7 @@ export default function Home() {
                   </p>
 
                   <ul className="mt-4 flex flex-col gap-2.5">
-                    {SESSIONS.map((s) => {
+                    {sessions.map((s) => {
                       const on = mergeSelected.includes(s.id);
                       return (
                         <li key={s.id}>
@@ -1274,8 +1430,8 @@ export default function Home() {
                 {(
                   [
                     { id: "recorder", label: "Recorder" },
-                    { id: "sessions", label: "Sessions 4" },
-                    { id: "merge", label: "Merge for AI 2" },
+                    { id: "sessions", label: `Sessions ${sessions.length}` },
+                    { id: "merge", label: `Merge for AI ${mergeSelected.length}` },
                   ] as const
                 ).map((item) => (
                   <button
@@ -1311,50 +1467,19 @@ export default function Home() {
               <h2 className="font-display text-[22px] font-bold">
                 AI Setup
               </h2>
-              <p className="mt-1.5 text-[13.5px] leading-6 text-[var(--muted)]">
-                Download the on-device models once. After this, everything
-                runs on your phone — no upload, no subscription.
-              </p>
 
-              <div className="mt-4 flex flex-col gap-3">
-                <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-3.5">
-                  <div className="flex items-center justify-between text-[13.5px]">
-                    <span className="font-semibold">
-                      Whisper Small — Bangla speech
-                    </span>
-                    <span className="font-mono text-[12px] text-[var(--muted)]">
-                      ~290 MB · {whisperPct}%
-                    </span>
-                  </div>
-                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--border)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all"
-                      style={{ width: `${whisperPct}%` }}
-                    />
-                  </div>
-                </div>
-                <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface-2)] p-3.5">
-                  <div className="flex items-center justify-between text-[13.5px]">
-                    <span className="font-semibold">
-                      Qwen3.5-4B — Notes
-                    </span>
-                    <span className="font-mono text-[12px] text-[var(--muted)]">
-                      ~2.7 GB · {qwenPct}%
-                    </span>
-                  </div>
-                  <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--border)]">
-                    <div
-                      className="h-full rounded-full bg-[var(--accent)] transition-all"
-                      style={{ width: `${qwenPct}%` }}
-                    />
-                  </div>
-                </div>
+              <div className="mt-4 flex items-center justify-between text-[13.5px]">
+                <span className="text-[var(--muted)]">{setupStatus}</span>
+                <span className="font-mono text-[12px] text-[var(--muted)]">
+                  {overallPct}%
+                </span>
               </div>
-
-              <p className="mt-3 text-[12.5px] text-[var(--muted)]">
-                About 3 GB total · Wi-Fi recommended · Models stay on your
-                phone
-              </p>
+              <div className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--border)]">
+                <div
+                  className="h-full rounded-full bg-[var(--accent)] transition-all"
+                  style={{ width: `${overallPct}%` }}
+                />
+              </div>
 
               {whisperPct === 100 && qwenPct === 100 ? (
                 <button
@@ -1374,6 +1499,45 @@ export default function Home() {
                   {downloading ? "Downloading models…" : "Download models"}
                 </button>
               )}
+            </div>
+          </div>
+        )}
+        {/* ---------- Delete session confirm ---------- */}
+        {deleteTarget && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delete this session?"
+            className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 sm:items-center"
+            onClick={() => setDeleteTarget(null)}
+          >
+            <div
+              className="w-full max-w-[400px] rounded-t-3xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h2 className="font-display text-[22px] font-bold">
+                Delete this session?
+              </h2>
+              <p className="mt-2 text-[13.5px] leading-6 text-[var(--muted)]">
+                &ldquo;{deleteTarget.title}&rdquo; ({deleteTarget.filename})
+                will be removed from this device. This cannot be undone.
+              </p>
+              <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] py-3 text-[15px] font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={confirmDelete}
+                  className="rounded-full bg-[var(--accent)] py-3 text-[15px] font-semibold text-white"
+                >
+                  Delete
+                </button>
+              </div>
             </div>
           </div>
         )}
